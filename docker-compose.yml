@@ -1,0 +1,56 @@
+# Production-style stack:  browser -> web (nginx) -> backend (FastAPI) -> ollama
+#   docker compose up -d --build        then open http://localhost:8501
+services:
+  ollama:                                   # the LLM server (official image)
+    image: ollama/ollama:latest
+    restart: unless-stopped
+    volumes:
+      - ollama_models:/root/.ollama         # model weights persist across restarts
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      retries: 20
+
+  model-pull:                               # one-shot job: make sure the model exists, then exit
+    image: ollama/ollama:latest
+    depends_on:
+      ollama: { condition: service_healthy }
+    environment: [OLLAMA_HOST=ollama:11434]
+    entrypoint: ["ollama", "pull", "${RAG_LLM_MODEL:-llama3.2:3b}"]
+    restart: "no"
+
+  backend:                                  # not published to the host: only nginx can reach it
+    build: { context: ./backend, target: runtime }
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      RAG_ENV: prod
+      RAG_DATA_DIR: /data
+      RAG_OLLAMA_HOST: http://ollama:11434
+      RAG_TRUST_PROXY: "true"               # safe: the only client is our own nginx
+    volumes:
+      - backend_data:/data                  # SQLite DB + uploaded PDFs + vector index
+    depends_on:
+      ollama: { condition: service_healthy }
+      model-pull: { condition: service_completed_successfully }
+    read_only: true                         # container filesystem is immutable except the mounted volumes
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 3g
+    stop_grace_period: 30s
+
+  web:                                      # static UI + reverse proxy
+    build: ./frontend
+    restart: unless-stopped
+    ports: ["8501:8080"]
+    depends_on:
+      backend: { condition: service_healthy }
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+
+volumes:
+  ollama_models:
+  backend_data:
